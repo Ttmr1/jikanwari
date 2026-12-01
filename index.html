@@ -628,6 +628,13 @@
     background: #fff;
   }
   .form-error { color: #B23A3A; font-size: 12px; margin-top: 4px; }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+  .chip {
+    border: 1px solid #cfc9b8; background: none; color: #5C594E;
+    border-radius: 999px; padding: 6px 14px; font-size: 13px; font-family: inherit;
+    cursor: pointer; -webkit-tap-highlight-color: transparent;
+  }
+  .chip.on { background: #24344D; border-color: #24344D; color: #FAF7EF; }
   .color-row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
   .swatch {
     width: 28px; height: 28px; border-radius: 50%;
@@ -900,6 +907,9 @@
 <div class="modal-overlay" id="overlay">
   <div class="modal" onclick="event.stopPropagation()">
     <h2 id="modalTitle">講義を登録</h2>
+    <div class="field">クォーター
+      <div class="chips" id="qRow"></div>
+    </div>
     <div class="field">
       <div class="slots-head">
         <span>曜日・時限</span>
@@ -1528,6 +1538,7 @@ function openNewForm(day, periodId) {
     name: '',
     room: '',
     colorIdx: 0,
+    qs: [getActivePattern().name], // 登録するQ(初期値は今開いているQ)
     slots: [{ day: day || DAYS[0], period: periodId || PERIODS[0].id }],
   };
   fillFormUI();
@@ -1543,6 +1554,7 @@ function openEditForm(course) {
     room: course.room,
     colorIdx: course.colorIdx,
     originalName: course.name,
+    qs: [getActivePattern().name],
     slots: [{ day: course.day, period: course.period }],
   };
   fillFormUI();
@@ -1590,8 +1602,30 @@ function fillFormUI() {
   } else {
     syncNote.style.display = 'none';
   }
+  renderQRow();
   renderSlotsUI();
   renderColorRow();
+}
+
+// 登録するQのチップ(最低1つは選んだ状態にする)
+function renderQRow() {
+  const row = document.getElementById('qRow');
+  row.innerHTML = '';
+  Q_NAMES.forEach(q => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'chip' + (currentForm.qs.includes(q) ? ' on' : '');
+    b.textContent = q;
+    b.addEventListener('click', () => toggleFormQ(q));
+    row.appendChild(b);
+  });
+}
+
+function toggleFormQ(q) {
+  const has = currentForm.qs.includes(q);
+  if (has && currentForm.qs.length === 1) return;
+  currentForm.qs = Q_NAMES.filter(x => (x === q ? !has : currentForm.qs.includes(x)));
+  renderQRow();
 }
 
 function closeForm() {
@@ -1615,42 +1649,37 @@ async function submitForm() {
   currentForm.slots.forEach(s => dedup.set(s.day + '_' + s.period, s));
   const slots = Array.from(dedup.values());
 
-  // remove the course being edited (if any) and any existing course
-  // occupying a slot we're about to (re)write, then insert fresh entries
-  let working = courses.filter(c => c.id !== currentForm.id);
-  slots.forEach(s => {
-    working = working.filter(c => !(c.day === s.day && c.period === s.period));
-  });
+  const info = { name: currentForm.name, room: currentForm.room, colorIdx: currentForm.colorIdx };
+  const active = getActivePattern();
+  const sameYear = sameYearPatterns();
+  const editId = currentForm.id;
+  const from = currentForm.originalName;
 
-  // 編集時: 同じ時間割内の同名コマ(2コマ連続など)も名前・教室・色を揃える
-  if (currentForm.id && currentForm.originalName) {
-    const from = currentForm.originalName;
-    const { name, room, colorIdx } = currentForm;
-    working = working.map(c => c.name === from ? { ...c, name, room, colorIdx } : c);
-  }
+  // 編集中の講義は、いったん今のQから外す(Qを変えた場合は移動になる)
+  if (editId) active.courses = active.courses.filter(c => c.id !== editId);
 
-  const newCourses = slots.map((s, idx) => ({
-    id: (currentForm.id && idx === 0) ? currentForm.id : uid(),
-    day: s.day,
-    period: s.period,
-    name: currentForm.name,
-    room: currentForm.room,
-    colorIdx: currentForm.colorIdx,
-  }));
-
-  // 編集時: 同じ年度の他のQにある同名の講義にも名前・教室・色を反映
-  // (曜日・時限は時間割ごとに違うので変更しない)
-  if (currentForm.id && currentForm.originalName) {
-    const from = currentForm.originalName;
-    const { name, room, colorIdx } = currentForm;
-    sameYearPatterns().forEach(p => {
-      if (p.id === activePatternId) return;
-      p.courses = p.courses.map(c => c.name === from ? { ...c, name, room, colorIdx } : c);
+  // 編集時: 同じ年度の同名の講義(他のQ・連続コマ)にも、名前・教室・色を反映する
+  // (曜日・時限はQごとに違うので変更しない。別の年度の同名の講義は対象外)
+  if (editId && from) {
+    sameYear.forEach(p => {
+      p.courses = p.courses.map(c => c.name === from ? { ...c, ...info } : c);
     });
   }
 
-  const next = [...working, ...newCourses];
-  await saveCourses(next);
+  // 選んだQすべてに登録する(同じコマの既存の講義は置き換える)
+  sameYear.filter(p => currentForm.qs.includes(p.name)).forEach(p => {
+    const rest = p.courses.filter(c => !slots.some(s => s.day === c.day && s.period === c.period));
+    const added = slots.map((s, idx) => ({
+      id: (editId && idx === 0 && p === active) ? editId : uid(),
+      day: s.day,
+      period: s.period,
+      ...info,
+    }));
+    p.courses = [...rest, ...added];
+  });
+
+  courses = active.courses;
+  await persistAppData();
   renderGrid();
   closeForm();
 }
