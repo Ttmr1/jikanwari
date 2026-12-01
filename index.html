@@ -426,6 +426,29 @@
   .pattern-icon-btn:disabled { opacity: 0.3; cursor: default; }
   .pattern-icon-btn:disabled:hover { background: none; color: #8A8676; }
 
+  .q-nav { display: flex; align-items: center; gap: 10px; }
+  .q-nav h1 { margin: 0; }
+  .q-nav .cal-nav-btn:disabled { opacity: 0.3; cursor: default; }
+  .year-dd { position: relative; display: inline-block; margin-bottom: 8px; }
+  .year-btn { font-size: 13px; padding: 7px 12px; }
+  .year-btn:disabled { opacity: 0.35; cursor: default; }
+  .year-menu {
+    display: none;
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    min-width: 220px;
+    max-width: min(280px, calc(100vw - 40px));
+    background: #FAF7EF;
+    border: 1px solid #24344D;
+    border-radius: 8px;
+    box-shadow: 0 12px 28px rgba(0,0,0,0.18);
+    z-index: 40;
+    padding: 6px;
+  }
+  .year-menu.open { display: block; }
+  .year-menu .pattern-menu-item.danger { color: #B23A3A; }
+
   .grid-scroll {
     overflow-x: auto;
     -webkit-overflow-scrolling: touch;
@@ -817,7 +840,15 @@
 <div class="wrap">
   <header>
     <div>
-      <h1 id="appTitle">時間割</h1>
+      <div class="year-dd">
+        <button type="button" id="yearBtn" class="btn-mode-select year-btn" aria-label="年度選択" aria-haspopup="true"></button>
+        <div id="yearMenu" class="year-menu"></div>
+      </div>
+      <div class="q-nav">
+        <button type="button" id="prevQBtn" class="cal-nav-btn" aria-label="前のクォーター">‹</button>
+        <h1 id="appTitle">時間割</h1>
+        <button type="button" id="nextQBtn" class="cal-nav-btn" aria-label="次のクォーター">›</button>
+      </div>
     </div>
     <div class="header-actions">
       <div class="menu-wrap">
@@ -910,6 +941,39 @@
       <div style="display:flex; gap:8px;">
         <button class="btn btn-ghost" id="viewCloseBtn">閉じる</button>
         <button class="btn btn-primary" id="viewEditBtn">講義編集</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-overlay" id="addYearOverlay">
+  <div class="modal" onclick="event.stopPropagation()">
+    <h2>年度を追加</h2>
+    <label class="field">西暦(4桁)
+      <input type="text" id="addYearInput" inputmode="numeric" maxlength="4" placeholder="例 2027" />
+      <div class="form-error" id="addYearError" style="display:none;">2000〜2100の西暦4桁で入力してください</div>
+    </label>
+    <div class="modal-actions">
+      <div></div>
+      <div style="display:flex; gap:8px;">
+        <button class="btn btn-ghost" id="addYearCancelBtn">キャンセル</button>
+        <button class="btn btn-primary" id="addYearOkBtn">追加</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-overlay" id="renameYearOverlay">
+  <div class="modal" onclick="event.stopPropagation()">
+    <h2>年度の名前を変更</h2>
+    <label class="field">空にすると「2026年度」の表示に戻ります
+      <input type="text" id="renameYearInput" maxlength="20" aria-label="年度の表示名" />
+    </label>
+    <div class="modal-actions">
+      <div></div>
+      <div style="display:flex; gap:8px;">
+        <button class="btn btn-ghost" id="renameYearCancelBtn">キャンセル</button>
+        <button class="btn btn-primary" id="renameYearOkBtn">保存</button>
       </div>
     </div>
   </div>
@@ -1068,7 +1132,7 @@ let patterns = [];         // [{ id, name, courses: [...] }, ...]
 let activePatternId = null;
 let courses = [];          // courses of the currently active pattern (kept in sync)
 let currentForm = null; // {id, name, room, colorIdx, slots: [{day, period}, ...]}
-let renamingPatternId = null;
+const Q_NAMES = ['1Q', '2Q', '3Q', '4Q'];
 let patternMenuOpen = false;
 let cellMode = 'view'; // 'view' | 'register' | 'lock' | 'delete'
 let selectedForDelete = new Set();
@@ -1081,6 +1145,58 @@ let generalMemo = "";
 let notifySettings = { enabled: false, offsets: [30] };
 let notificationTimers = [];
 let generalMemoSaveTimer = null;
+let yearOrder = [];          // 年度の並び順 [2026, 2027]
+let yearNames = {};          // 年度の表示名 { 2026: '2026年度(留学)' }(未設定なら「2026年度」)
+let yearMenuOpen = false;
+let renamingYear = null;
+
+// --- fiscal years (年度は4月始まり: 2026/4〜2027/3 = 2026年度) ---
+function fiscalYear(d = new Date()) {
+  return d.getMonth() >= 3 ? d.getFullYear() : d.getFullYear() - 1;
+}
+function yearLabel(y) { return yearNames[y] || `${y}年度`; }
+function patternsOf(year) {
+  return patterns.filter(p => p.year === year).sort((a, b) => Q_NAMES.indexOf(a.name) - Q_NAMES.indexOf(b.name));
+}
+// 指定した年度の1Q〜4Qを(なければ)作る。1Q〜4Q以外の名前の時間割は、空いているQに順に割り当てる
+function ensureQuarters(year) {
+  const list = patterns.filter(p => p.year === year);
+  const seen = new Set();
+  const keep = [];
+  list.forEach(p => { if (Q_NAMES.includes(p.name) && !seen.has(p.name)) { seen.add(p.name); keep.push(p); } });
+  const free = Q_NAMES.filter(q => !seen.has(q));
+  list.forEach(p => {
+    if (Q_NAMES.includes(p.name)) return;
+    const q = free.shift();
+    if (q) { p.name = q; keep.push(p); }
+  });
+  patterns = patterns.filter(p => p.year !== year || keep.includes(p));
+  Q_NAMES.forEach(q => {
+    if (!patterns.some(p => p.year === year && p.name === q)) patterns.push({ id: uid(), year, name: q, courses: [] });
+  });
+  patterns.sort((a, b) => yearOrder.indexOf(a.year) - yearOrder.indexOf(b.year) || Q_NAMES.indexOf(a.name) - Q_NAMES.indexOf(b.name));
+}
+function currentYear() {
+  const p = patterns.find(x => x.id === activePatternId) || patterns[0];
+  return p ? p.year : fiscalYear();
+}
+function sameYearPatterns() { return patternsOf(currentYear()); }
+// 並びを入れ替えていなければ西暦順の位置に、入れ替えていれば末尾に追加する
+function addYearToOrder(year) {
+  if (yearOrder.includes(year)) return;
+  const ascending = yearOrder.every((y, i) => !i || yearOrder[i - 1] < y);
+  yearOrder.push(year);
+  if (ascending) yearOrder.sort((a, b) => a - b);
+}
+function normalizeYearNames(raw) {
+  const out = {};
+  if (raw && typeof raw === 'object') {
+    Object.keys(raw).forEach(k => {
+      if (/^\d{4}$/.test(k) && typeof raw[k] === 'string' && raw[k].trim()) out[k] = raw[k].trim().slice(0, 20);
+    });
+  }
+  return out;
+}
 
 function uid() {
   return Math.random().toString(36).slice(2, 10);
@@ -1151,6 +1267,12 @@ async function loadAppData() {
         data.memos = normalizeMemos(data.memos);
         if (typeof data.generalMemo !== 'string') data.generalMemo = '';
         data.notifySettings = normalizeNotifySettings(data.notifySettings);
+        // 年度のない古いデータは、今の年度のものとして扱う
+        data.patterns.forEach(p => { if (!Number.isInteger(p.year)) p.year = fiscalYear(); });
+        data.yearNames = normalizeYearNames(data.yearNames);
+        const allYears = [...new Set(data.patterns.map(p => p.year))].sort((a, b) => a - b);
+        const savedOrder = Array.isArray(data.yearOrder) ? data.yearOrder.filter(y => allYears.includes(y)) : [];
+        data.yearOrder = [...new Set([...savedOrder, ...allYears])];
         return data;
       }
     } catch (e) {
@@ -1167,8 +1289,10 @@ async function loadAppData() {
 
   const firstId = uid();
   return {
-    patterns: [{ id: firstId, name: '時間割1', courses: legacyCourses }],
+    patterns: [{ id: firstId, year: fiscalYear(), name: '時間割1', courses: legacyCourses }],
     activeId: firstId,
+    yearOrder: [fiscalYear()],
+    yearNames: {},
     periods: clonePeriods(DEFAULT_PERIODS),
     memos: {},
     generalMemo: '',
@@ -1177,7 +1301,7 @@ async function loadAppData() {
 }
 
 async function persistAppData() {
-  const ok = await writeStorageRaw(STORAGE_KEY, JSON.stringify({ patterns, activeId: activePatternId, periods: PERIODS, memos, generalMemo, notifySettings }));
+  const ok = await writeStorageRaw(STORAGE_KEY, JSON.stringify({ patterns, activeId: activePatternId, yearOrder, yearNames, periods: PERIODS, memos, generalMemo, notifySettings }));
   if (ok) hideSaveError(); else showSaveError();
 }
 
@@ -1200,80 +1324,17 @@ function findCourse(day, periodId) {
 }
 
 // --- pattern management ---
-async function switchPattern(id) {
-  if (id === activePatternId) { closePatternMenu(); return; }
-  activePatternId = id;
-  courses = getActivePattern().courses;
+async function stepQuarter(dir) {
+  if (cellMode === 'lock') return;
+  const list = sameYearPatterns();
+  const next = list[list.findIndex(p => p.id === activePatternId) + dir];
+  if (!next) return;
+  activePatternId = next.id;
+  courses = next.courses;
+  selectedForDelete.clear();
+  updateDeleteBannerCount();
   renderGrid();
   updatePatternMenuButton();
-  closePatternMenu();
-  await persistAppData();
-}
-
-function nextDefaultPatternName() {
-  const used = new Set(patterns.map(p => p.name));
-  let n = patterns.length + 1;
-  while (used.has(`時間割${n}`)) n++;
-  return `時間割${n}`;
-}
-
-async function addPattern() {
-  const p = { id: uid(), name: nextDefaultPatternName(), courses: [] };
-  patterns.push(p);
-  activePatternId = p.id;
-  courses = p.courses;
-  renderGrid();
-  updatePatternMenuButton();
-  renamingPatternId = p.id;
-  renderPatternMenu();
-  await persistAppData();
-  const input = document.querySelector(`.pattern-name-input[data-id="${p.id}"]`);
-  if (input) { input.focus(); input.select(); }
-}
-
-function startRenamePattern(id) {
-  renamingPatternId = id;
-  renderPatternMenu();
-  const input = document.querySelector(`.pattern-name-input[data-id="${id}"]`);
-  if (input) { input.focus(); input.select(); }
-}
-
-async function commitRenamePattern(id, rawValue) {
-  const p = patterns.find(x => x.id === id);
-  renamingPatternId = null;
-  if (p) {
-    const name = rawValue.trim();
-    if (name) p.name = name;
-  }
-  renderPatternMenu();
-  updatePatternMenuButton();
-  await persistAppData();
-}
-
-async function deletePattern(id) {
-  if (patterns.length <= 1) return;
-  const p = patterns.find(x => x.id === id);
-  if (!p) return;
-  if (!confirm(`「${p.name}」を削除しますか?この操作は取り消せません。`)) return;
-  patterns = patterns.filter(x => x.id !== id);
-  if (activePatternId === id) {
-    activePatternId = patterns[0].id;
-    courses = patterns[0].courses;
-    renderGrid();
-  }
-  updatePatternMenuButton();
-  renderPatternMenu();
-  await persistAppData();
-}
-
-async function movePattern(id, delta) {
-  const idx = patterns.findIndex(p => p.id === id);
-  if (idx < 0) return;
-  const newIdx = idx + delta;
-  if (newIdx < 0 || newIdx >= patterns.length) return;
-  const [item] = patterns.splice(idx, 1);
-  patterns.splice(newIdx, 0, item);
-  renderPatternMenu();
   await persistAppData();
 }
 
@@ -1281,11 +1342,17 @@ function updatePatternMenuButton() {
   const active = getActivePattern();
   const name = active ? active.name : '時間割';
   document.getElementById('appTitle').textContent = name;
+  document.getElementById('yearBtn').textContent = `${yearLabel(currentYear())} ▾`;
+  const qList = sameYearPatterns();
+  const qIdx = qList.findIndex(p => p.id === activePatternId);
+  document.getElementById('prevQBtn').disabled = cellMode === 'lock' || qIdx <= 0;
+  document.getElementById('nextQBtn').disabled = cellMode === 'lock' || qIdx >= qList.length - 1;
+  renderYearMenu();
 }
 
 function togglePatternMenu() {
+  closeYearMenu();
   patternMenuOpen = !patternMenuOpen;
-  renamingPatternId = null;
   if (patternMenuOpen) renderPatternMenu();
   document.getElementById('patternMenu').classList.toggle('open', patternMenuOpen);
 }
@@ -1313,84 +1380,6 @@ function renderPatternMenu() {
   settingsItem.textContent = '設定';
   settingsItem.addEventListener('click', () => { closePatternMenu(); openSettingsModal(); });
   menu.appendChild(settingsItem);
-
-  menu.appendChild(Object.assign(document.createElement('div'), { className: 'pattern-menu-sep' }));
-
-  const label = document.createElement('div');
-  label.className = 'pattern-menu-label';
-  label.textContent = '時間割';
-  menu.appendChild(label);
-
-  patterns.forEach((p, idx) => {
-    const row = document.createElement('div');
-    row.className = 'pattern-row' + (p.id === activePatternId ? ' active' : '');
-
-    if (renamingPatternId === p.id) {
-      const input = document.createElement('input');
-      input.type = 'text';
-      input.className = 'pattern-name-input';
-      input.dataset.id = p.id;
-      input.value = p.name;
-      input.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') { e.preventDefault(); input.blur(); }
-        if (e.key === 'Escape') { renamingPatternId = null; renderPatternMenu(); }
-      });
-      input.addEventListener('blur', () => commitRenamePattern(p.id, input.value));
-      row.appendChild(input);
-    } else {
-      const upBtn = document.createElement('button');
-      upBtn.type = 'button';
-      upBtn.className = 'pattern-icon-btn';
-      upBtn.textContent = '▲';
-      upBtn.setAttribute('aria-label', `${p.name}を上へ移動`);
-      upBtn.disabled = idx === 0;
-      upBtn.addEventListener('click', (e) => { e.stopPropagation(); movePattern(p.id, -1); });
-      row.appendChild(upBtn);
-
-      const downBtn = document.createElement('button');
-      downBtn.type = 'button';
-      downBtn.className = 'pattern-icon-btn';
-      downBtn.textContent = '▼';
-      downBtn.setAttribute('aria-label', `${p.name}を下へ移動`);
-      downBtn.disabled = idx === patterns.length - 1;
-      downBtn.addEventListener('click', (e) => { e.stopPropagation(); movePattern(p.id, 1); });
-      row.appendChild(downBtn);
-
-      const nameBtn = document.createElement('button');
-      nameBtn.type = 'button';
-      nameBtn.className = 'pattern-name-btn';
-      nameBtn.textContent = p.name;
-      nameBtn.addEventListener('click', () => switchPattern(p.id));
-      row.appendChild(nameBtn);
-
-      const renameBtn = document.createElement('button');
-      renameBtn.type = 'button';
-      renameBtn.className = 'pattern-icon-btn';
-      renameBtn.textContent = '✎';
-      renameBtn.setAttribute('aria-label', `${p.name}の名前を変更`);
-      renameBtn.addEventListener('click', (e) => { e.stopPropagation(); startRenamePattern(p.id); });
-      row.appendChild(renameBtn);
-
-      if (patterns.length > 1) {
-        const delBtn = document.createElement('button');
-        delBtn.type = 'button';
-        delBtn.className = 'pattern-icon-btn danger';
-        delBtn.textContent = '🗑';
-        delBtn.setAttribute('aria-label', `${p.name}を削除`);
-        delBtn.addEventListener('click', (e) => { e.stopPropagation(); deletePattern(p.id); });
-        row.appendChild(delBtn);
-      }
-    }
-
-    menu.appendChild(row);
-  });
-
-  const addItem = document.createElement('button');
-  addItem.type = 'button';
-  addItem.className = 'pattern-menu-item add';
-  addItem.textContent = '＋ 新しい時間割を追加';
-  addItem.addEventListener('click', () => addPattern());
-  menu.appendChild(addItem);
 }
 
 // --- render grid ---
@@ -1565,25 +1554,25 @@ function openEditForm(course) {
 // 指定した講義名と同名のコマ数(編集中のコマ自身は除く。同じ時間割内も含む)
 function countSameName(name, excludeId) {
   let n = 0;
-  patterns.forEach(p => {
+  sameYearPatterns().forEach(p => {
     p.courses.forEach(c => { if (c.name === name && c.id !== excludeId) n++; });
   });
   return n;
 }
 
-// 他の時間割にある、指定した講義名群と同名のコマ数
+// 同じ年度の他のQにある、指定した講義名群と同名のコマ数
 function countInOtherPatterns(names) {
   let n = 0;
-  patterns.forEach(p => {
+  sameYearPatterns().forEach(p => {
     if (p.id === activePatternId) return;
     p.courses.forEach(c => { if (names.has(c.name)) n++; });
   });
   return n;
 }
 
-// 他の時間割から、指定した講義名群と同名のコマをすべて削除
+// 同じ年度の他のQから、指定した講義名群と同名のコマをすべて削除
 function removeFromOtherPatterns(names) {
-  patterns.forEach(p => {
+  sameYearPatterns().forEach(p => {
     if (p.id === activePatternId) return;
     p.courses = p.courses.filter(c => !names.has(c.name));
   });
@@ -1596,7 +1585,7 @@ function fillFormUI() {
   const syncNote = document.getElementById('fSyncNote');
   const syncCount = currentForm.originalName ? countSameName(currentForm.originalName, currentForm.id) : 0;
   if (syncCount > 0) {
-    syncNote.textContent = `同名の講義(${syncCount}件。他の時間割・連続コマを含む)にも、名前・教室・色の変更が反映されます`;
+    syncNote.textContent = `同名の講義(${syncCount}件。同じ年度の他のQ・連続コマを含む)にも、名前・教室・色の変更が反映されます`;
     syncNote.style.display = 'block';
   } else {
     syncNote.style.display = 'none';
@@ -1649,12 +1638,12 @@ async function submitForm() {
     colorIdx: currentForm.colorIdx,
   }));
 
-  // 編集時: 他の時間割にある同名の講義にも名前・教室・色を反映
+  // 編集時: 同じ年度の他のQにある同名の講義にも名前・教室・色を反映
   // (曜日・時限は時間割ごとに違うので変更しない)
   if (currentForm.id && currentForm.originalName) {
     const from = currentForm.originalName;
     const { name, room, colorIdx } = currentForm;
-    patterns.forEach(p => {
+    sameYearPatterns().forEach(p => {
       if (p.id === activePatternId) return;
       p.courses = p.courses.map(c => c.name === from ? { ...c, name, room, colorIdx } : c);
     });
@@ -1670,12 +1659,189 @@ async function deleteCourse() {
   if (!currentForm || !currentForm.id) return;
   const names = new Set([currentForm.originalName || currentForm.name]);
   const other = countInOtherPatterns(names);
-  if (other > 0 && !confirm(`他の時間割にある同名の講義(${other}件)も削除されます。削除しますか?`)) return;
+  if (other > 0 && !confirm(`同じ年度の他のQにある同名の講義(${other}件)も削除されます。削除しますか?`)) return;
   removeFromOtherPatterns(names);
   const next = courses.filter(c => c.id !== currentForm.id);
   await saveCourses(next);
   renderGrid();
   closeForm();
+}
+
+// --- 年度: 切り替え・追加・名前変更・並べ替え・削除 ---
+function toggleYearMenu() {
+  closePatternMenu();
+  yearMenuOpen = !yearMenuOpen;
+  if (yearMenuOpen) renderYearMenu();
+  document.getElementById('yearMenu').classList.toggle('open', yearMenuOpen);
+}
+
+function closeYearMenu() {
+  if (!yearMenuOpen) return;
+  yearMenuOpen = false;
+  document.getElementById('yearMenu').classList.remove('open');
+}
+
+function renderYearMenu() {
+  const menu = document.getElementById('yearMenu');
+  menu.innerHTML = '';
+  const nowYear = currentYear();
+
+  yearOrder.forEach((y, idx) => {
+    const row = document.createElement('div');
+    row.className = 'pattern-row' + (y === nowYear ? ' active' : '');
+
+    const mkIcon = (text, label, onClick, disabled, extraClass) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'pattern-icon-btn' + (extraClass ? ' ' + extraClass : '');
+      b.textContent = text;
+      b.setAttribute('aria-label', label);
+      b.disabled = !!disabled;
+      b.addEventListener('click', (e) => { e.stopPropagation(); onClick(); });
+      return b;
+    };
+
+    row.appendChild(mkIcon('▲', `${yearLabel(y)}を上へ移動`, () => moveYear(y, -1), idx === 0));
+    row.appendChild(mkIcon('▼', `${yearLabel(y)}を下へ移動`, () => moveYear(y, 1), idx === yearOrder.length - 1));
+
+    const nameBtn = document.createElement('button');
+    nameBtn.type = 'button';
+    nameBtn.className = 'pattern-name-btn';
+    nameBtn.textContent = yearLabel(y);
+    nameBtn.addEventListener('click', (e) => { e.stopPropagation(); switchYear(y); });
+    row.appendChild(nameBtn);
+
+    row.appendChild(mkIcon('✎', `${yearLabel(y)}の名前を変更`, () => openYearRename(y)));
+    menu.appendChild(row);
+  });
+
+  menu.appendChild(Object.assign(document.createElement('div'), { className: 'pattern-menu-sep' }));
+
+  const addItem = document.createElement('button');
+  addItem.type = 'button';
+  addItem.className = 'pattern-menu-item add';
+  addItem.textContent = '＋ 年度を追加';
+  addItem.addEventListener('click', (e) => { e.stopPropagation(); openYearAdd(); });
+  menu.appendChild(addItem);
+
+  if (yearOrder.length > 1) {
+    const delItem = document.createElement('button');
+    delItem.type = 'button';
+    delItem.className = 'pattern-menu-item danger';
+    delItem.textContent = '－ この年度を削除';
+    delItem.addEventListener('click', (e) => { e.stopPropagation(); deleteCurrentYear(); });
+    menu.appendChild(delItem);
+  }
+}
+
+// 年度を変えても、同じ名前の時間割があればそれを開く(なければその年度の先頭)
+async function openYear(year) {
+  const name = getActivePattern().name;
+  const list = patternsOf(year);
+  const next = list.find(p => p.name === name) || list[0];
+  if (!next) return;
+  activePatternId = next.id;
+  courses = next.courses;
+  selectedForDelete.clear();
+  updateDeleteBannerCount();
+  renderGrid();
+  updatePatternMenuButton();
+  renderPatternMenu();
+  await persistAppData();
+}
+
+async function switchYear(year) {
+  closeYearMenu();
+  if (year === currentYear()) return;
+  await openYear(year);
+}
+
+async function moveYear(year, delta) {
+  const idx = yearOrder.indexOf(year);
+  const newIdx = idx + delta;
+  if (idx < 0 || newIdx < 0 || newIdx >= yearOrder.length) return;
+  [yearOrder[idx], yearOrder[newIdx]] = [yearOrder[newIdx], yearOrder[idx]];
+  renderYearMenu();
+  await persistAppData();
+}
+
+function openYearAdd() {
+  closeYearMenu();
+  const input = document.getElementById('addYearInput');
+  input.value = String(Math.min(Math.max(...yearOrder) + 1, 2100)); // 初期値は最後の年度の次の年
+  document.getElementById('addYearError').style.display = 'none';
+  document.getElementById('addYearOverlay').classList.add('open');
+  input.focus();
+  input.select();
+}
+
+function closeYearAdd() {
+  document.getElementById('addYearOverlay').classList.remove('open');
+}
+
+async function applyYearAdd() {
+  // 全角数字も受け付ける
+  const text = document.getElementById('addYearInput').value
+    .replace(/[０-９]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0)).trim();
+  const year = Number(text);
+  if (!/^\d{4}$/.test(text) || year < 2000 || year > 2100) {
+    document.getElementById('addYearError').style.display = 'block';
+    return;
+  }
+  // すでにある年度なら何も増えず、その年度に移動するだけ
+  if (!yearOrder.includes(year)) {
+    addYearToOrder(year);
+    ensureQuarters(year);
+  }
+  closeYearAdd();
+  await openYear(year);
+}
+
+function openYearRename(year) {
+  closeYearMenu();
+  renamingYear = year;
+  const input = document.getElementById('renameYearInput');
+  input.value = yearNames[year] || '';
+  input.placeholder = `${year}年度`;
+  document.getElementById('renameYearOverlay').classList.add('open');
+  input.focus();
+}
+
+function closeYearRename() {
+  document.getElementById('renameYearOverlay').classList.remove('open');
+  renamingYear = null;
+}
+
+async function applyYearRename() {
+  if (renamingYear === null) return;
+  const text = document.getElementById('renameYearInput').value.trim();
+  if (text) yearNames[renamingYear] = text;
+  else delete yearNames[renamingYear];
+  closeYearRename();
+  updatePatternMenuButton();
+  renderPatternMenu();
+  await persistAppData();
+}
+
+async function deleteCurrentYear() {
+  closeYearMenu();
+  if (yearOrder.length <= 1) return;
+  const year = currentYear();
+  if (!confirm(`${yearLabel(year)}の時間割(${patternsOf(year).length}件)をすべて削除しますか?この操作は取り消せません。`)) return;
+  patterns = patterns.filter(p => p.year !== year);
+  yearOrder = yearOrder.filter(y => y !== year);
+  delete yearNames[year];
+  // 削除した年度に一番近い年度を開く
+  const nearest = yearOrder.reduce((a, b) => (Math.abs(b - year) < Math.abs(a - year) ? b : a));
+  const first = patternsOf(nearest)[0];
+  activePatternId = first.id;
+  courses = first.courses;
+  selectedForDelete.clear();
+  updateDeleteBannerCount();
+  renderGrid();
+  updatePatternMenuButton();
+  renderPatternMenu();
+  await persistAppData();
 }
 
 // --- share via P2P (PeerJS), one-time transfer ---
@@ -1743,7 +1909,7 @@ function openShareModal() {
 function renderSharePatternList() {
   const list = document.getElementById('sharePatternList');
   list.innerHTML = '';
-  patterns.forEach(p => {
+  yearOrder.flatMap(y => patternsOf(y)).forEach(p => {
     const row = document.createElement('label');
     row.className = 'share-pattern-row';
 
@@ -1754,7 +1920,7 @@ function renderSharePatternList() {
     row.appendChild(cb);
 
     const span = document.createElement('span');
-    span.textContent = p.name;
+    span.textContent = `${yearLabel(p.year)} ${p.name}`;
     row.appendChild(span);
 
     list.appendChild(row);
@@ -2196,12 +2362,16 @@ function setCellMode(mode) {
   updateDeleteBannerCount();
   const locked = mode === 'lock';
   document.getElementById('patternMenuBtn').disabled = locked;
+  document.getElementById('yearBtn').disabled = locked;
+  document.getElementById('prevQBtn').disabled = locked;
+  document.getElementById('nextQBtn').disabled = locked;
   document.getElementById('calPrevBtn').disabled = locked;
   document.getElementById('calNextBtn').disabled = locked;
   document.getElementById('calTodayBtn').disabled = locked;
   document.getElementById('calendarSection').classList.toggle('locked', locked);
   document.getElementById('generalMemoTextarea').readOnly = locked;
-  if (locked) closePatternMenu();
+  if (locked) { closePatternMenu(); closeYearMenu(); }
+  updatePatternMenuButton();
   renderGrid();
 }
 
@@ -2242,7 +2412,7 @@ async function deleteFromViewModal() {
   if (!viewingCourse) return;
   const names = new Set([viewingCourse.name]);
   const other = countInOtherPatterns(names);
-  const extra = other > 0 ? `\n他の時間割にある同名の講義(${other}件)も削除されます。` : '';
+  const extra = other > 0 ? `\n同じ年度の他のQにある同名の講義(${other}件)も削除されます。` : '';
   if (!confirm(`「${viewingCourse.name}」を削除しますか?${extra}`)) return;
   removeFromOtherPatterns(names);
   const next = courses.filter(c => c.id !== viewingCourse.id);
@@ -2276,7 +2446,7 @@ async function deleteSelectedCourses() {
   if (selectedForDelete.size === 0) return;
   const names = new Set(courses.filter(c => selectedForDelete.has(c.id)).map(c => c.name));
   const other = countInOtherPatterns(names);
-  const extra = other > 0 ? `\n他の時間割にある同名の講義(${other}件)も削除されます。` : '';
+  const extra = other > 0 ? `\n同じ年度の他のQにある同名の講義(${other}件)も削除されます。` : '';
   if (!confirm(`選択した${selectedForDelete.size}件の講義を削除しますか?${extra}`)) return;
   removeFromOtherPatterns(names);
   const next = courses.filter(c => !selectedForDelete.has(c.id));
@@ -2325,7 +2495,7 @@ function buildSharePayload() {
 
   if (document.getElementById('shareIncludeTimetable').checked) {
     const selectedIds = Array.from(document.querySelectorAll('#sharePatternList input[type="checkbox"]:checked')).map(el => el.dataset.id);
-    const selectedPatterns = patterns.filter(p => selectedIds.includes(p.id)).map(p => ({ name: p.name, courses: p.courses }));
+    const selectedPatterns = yearOrder.flatMap(y => patternsOf(y)).filter(p => selectedIds.includes(p.id)).map(p => ({ year: p.year, yearName: yearNames[p.year] || '', name: p.name, courses: p.courses }));
     if (selectedPatterns.length) { payload.patterns = selectedPatterns; hasAny = true; }
   }
   if (document.getElementById('shareIncludeCalendar').checked && Object.keys(memos).length) {
@@ -2439,6 +2609,8 @@ function connectToShareCode() {
       const recvPatterns = Array.isArray(data.patterns)
         ? data.patterns
             .map(p => ({
+              year: Number.isInteger(p.year) && p.year >= 2000 && p.year <= 2100 ? p.year : fiscalYear(),
+              yearName: typeof p.yearName === 'string' ? p.yearName.trim().slice(0, 20) : '',
               name: typeof p.name === 'string' && p.name.trim() ? p.name.trim() : null,
               courses: sanitizeIncomingCourses(Array.isArray(p.courses) ? p.courses : []),
             }))
@@ -2493,7 +2665,7 @@ function renderImportPreview(received) {
 
     const title = document.createElement('div');
     title.className = 'preview-section-title';
-    title.textContent = p.name || `時間割${idx + 1}`;
+    title.textContent = `${p.yearName || p.year + '年度'} ${p.name || `時間割${idx + 1}`}`;
     section.appendChild(title);
 
     section.appendChild(buildPreviewGrid(p.courses));
@@ -2593,11 +2765,28 @@ async function importReceived() {
   const { patterns: recvPatterns, memos: recvMemos, generalMemo: recvGeneralMemo } = pendingImport;
 
   if (recvPatterns.length) {
-    recvPatterns.forEach(rp => {
-      const newCourses = rp.courses.map(c => ({ ...c, id: uid() }));
-      patterns.push({ id: uid(), name: rp.name || nextDefaultPatternName(), courses: newCourses });
+    // 届いた時間割を入れるQを決める(Q名があればそのQ。なければ、その年度の空いているQ)
+    const used = new Set();
+    const plan = recvPatterns.map(rp => {
+      addYearToOrder(rp.year);
+      ensureQuarters(rp.year);
+      const slots = patternsOf(rp.year);
+      const slot = (Q_NAMES.includes(rp.name) ? slots.find(p => p.name === rp.name) : null)
+        || slots.find(p => !p.courses.length && !used.has(p.id))
+        || slots.find(p => !used.has(p.id));
+      used.add(slot.id);
+      return { rp, slot };
     });
-    activePatternId = patterns[patterns.length - 1].id;
+    const overwritten = plan.filter(({ slot }) => slot.courses.length).map(({ rp, slot }) => `${rp.yearName || yearLabel(slot.year)} ${slot.name}`);
+    if (overwritten.length && !confirm(`${overwritten.join('、')} の今の内容は、届いた時間割で置き換わります。よろしいですか?`)) {
+      return;
+    }
+    plan.forEach(({ rp, slot }) => {
+      // 自分で付けた年度名があればそれを優先。なければ送り主の年度名を使う
+      if (rp.yearName && !yearNames[rp.year]) yearNames[rp.year] = rp.yearName;
+      slot.courses = rp.courses.map(c => ({ ...c, id: uid() }));
+    });
+    activePatternId = plan[plan.length - 1].slot.id;
     courses = getActivePattern().courses;
   }
 
@@ -2673,11 +2862,50 @@ document.getElementById('importAddBtn').addEventListener('click', importReceived
 document.getElementById('importDiscardBtn').addEventListener('click', importDiscard);
 document.getElementById('shareIncludeTimetable').addEventListener('change', toggleSharePatternListVisibility);
 
+document.getElementById('prevQBtn').addEventListener('click', () => stepQuarter(-1));
+document.getElementById('nextQBtn').addEventListener('click', () => stepQuarter(1));
+// 左右の矢印キー:前・次のQへ移動(モーダルを開いている間や、入力欄の操作中は動かさない)
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+  if (document.querySelector('.modal-overlay.open')) return;
+  if (e.target.closest && e.target.closest('input, textarea, select, [contenteditable]')) return;
+  e.preventDefault();
+  stepQuarter(e.key === 'ArrowRight' ? 1 : -1);
+});
+// スワイプ:指を置いた位置と離した位置の差で判定
+(function () {
+  const area = document.querySelector('.grid-scroll');
+  let sx = 0, sy = 0;
+  area.addEventListener('touchstart', (e) => { sx = e.touches[0].clientX; sy = e.touches[0].clientY; }, { passive: true });
+  area.addEventListener('touchend', (e) => {
+    const dx = e.changedTouches[0].clientX - sx;
+    const dy = e.changedTouches[0].clientY - sy;
+    if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) stepQuarter(dx < 0 ? 1 : -1);
+  }, { passive: true });
+})();
+document.getElementById('yearBtn').addEventListener('click', (e) => {
+  e.stopPropagation();
+  toggleYearMenu();
+});
+document.getElementById('addYearOkBtn').addEventListener('click', applyYearAdd);
+document.getElementById('addYearCancelBtn').addEventListener('click', closeYearAdd);
+document.getElementById('addYearOverlay').addEventListener('click', closeYearAdd);
+document.getElementById('addYearInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') applyYearAdd(); });
+document.getElementById('renameYearOkBtn').addEventListener('click', applyYearRename);
+document.getElementById('renameYearCancelBtn').addEventListener('click', closeYearRename);
+document.getElementById('renameYearOverlay').addEventListener('click', closeYearRename);
+document.getElementById('renameYearInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') applyYearRename(); });
+
 document.getElementById('patternMenuBtn').addEventListener('click', (e) => {
   e.stopPropagation();
   togglePatternMenu();
 });
 document.addEventListener('click', (e) => {
+  if (yearMenuOpen) {
+    const yd = document.querySelector('.year-dd');
+    if (yd && !yd.contains(e.target)) closeYearMenu();
+  }
   if (!patternMenuOpen) return;
   const wrap = document.querySelector('.menu-wrap');
   if (wrap && !wrap.contains(e.target)) closePatternMenu();
@@ -2687,10 +2915,14 @@ document.addEventListener('click', (e) => {
   const data = await loadAppData();
   patterns = data.patterns;
   activePatternId = data.activeId;
+  yearOrder = data.yearOrder;
+  yearNames = data.yearNames;
   PERIODS = data.periods;
   memos = data.memos;
   generalMemo = data.generalMemo;
   notifySettings = data.notifySettings;
+  yearOrder.forEach(ensureQuarters);
+  if (!patterns.some(p => p.id === activePatternId)) activePatternId = patternsOf(yearOrder[0])[0].id;
   courses = getActivePattern().courses;
   const today = new Date();
   calendarYear = today.getFullYear();
